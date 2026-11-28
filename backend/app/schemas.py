@@ -29,3 +29,11 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+
+
+class HandoverPayload(BaseModel):
+    """班段交接请求：交接入口必须关联排班核验回执。"""
+    receipt_id: int
+    segment_label: str
+    receiver: str = ""
+    remark: str | None = None

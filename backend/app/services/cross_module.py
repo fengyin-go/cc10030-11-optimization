@@ -5,9 +5,34 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Callable
 
 from app.store import store
+
+
+def parse_moment(value: Any, *, end_of_day: bool = False) -> datetime | None:
+    """把「日期」或「日期+时刻」字符串解析为 datetime，解析失败返回 None。
+
+    证书有效期与排班交接都可能精确到时刻（如 15 日 12:00 到期），
+    纯日期默认按当天 00:00 起算；``end_of_day`` 时按当天 23:59:59 收口。
+    """
+    if isinstance(value, datetime):
+        return value
+    text = str(value or "").strip().replace("/", "-")
+    if not text:
+        return None
+    # 兼容 "2026-11-15T12:00" 与 "2026-11-15 12:00"
+    text = text.replace("T", " ")
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            parsed = datetime.strptime(text, fmt)
+            if fmt == "%Y-%m-%d" and end_of_day:
+                return parsed.replace(hour=23, minute=59, second=59)
+            return parsed
+        except ValueError:
+            continue
+    return None
 
 
 def require_entity(module: str, entity_id: str | int, label: str = "") -> dict[str, Any] | None:
@@ -232,24 +257,172 @@ def charter_active_for_vessel(vessel_name: str) -> tuple[bool, str]:
     return True, ""
 
 
-def crew_cert_valid_for_shift(crew_name: str) -> tuple[bool, str]:
-    """船员证书过期或即将到期时不能排入新航次。"""
-    from datetime import date as date_type
+def _cert_position_matches(cert_row: dict[str, Any], position: str) -> bool:
+    """证书适用岗位与当班岗位是否一致。
 
-    today = date_type.today()
+    优先比对「适用岗位」字段；历史数据没有该字段时回退到证书类型，
+    两者都无法对应具体岗位时视为通用证书（不拦截，交由覆盖区间判断）。
+    """
+    if not position:
+        return True
+    cert_position = str(cert_row.get("适用岗位", "")).strip()
+    if cert_position:
+        return cert_position == position
+    cert_type = str(cert_row.get("证书类型", "")).strip()
+    if cert_type and cert_type not in ("", "船员证书样例1", "船员证书样例2", "船员证书样例3"):
+        return cert_type == position
+    return True
+
+
+def _cert_effective_window(cert_row: dict[str, Any]) -> tuple[datetime, datetime] | None:
+    """取一张证书的实际有效覆盖区间 [生效时刻, 到期时刻)。
+
+    只有「已核验」且未被撤销/标记到期的证书才是有效证据；
+    「签发日期」可精确到时刻，「有效期至」同样支持到分钟，
+    从而表达旧证 15 日 12:00 到期、新证当日接续这类边界。
+    """
+    if cert_row.get("status") != "已核验":
+        return None
+    start = parse_moment(cert_row.get("签发日期"))
+    end = parse_moment(cert_row.get("有效期至"), end_of_day=True)
+    if start is None or end is None or end <= start:
+        return None
+    return start, end
+
+
+def crew_cert_coverage(
+    crew_name: str,
+    window_start: Any,
+    window_end: Any,
+    position: str = "",
+) -> dict[str, Any]:
+    """计算船员证书对某一当班窗口的实际覆盖情况。
+
+    返回覆盖区间、未覆盖缺口和作为证据的证书清单。证书只在其
+    [签发日期, 有效期至) 区间内、且岗位匹配时才计入覆盖，
+    多张证书可拼接覆盖，避免一张证书只覆盖半天却被当成覆盖全天。
+    """
+    start = parse_moment(window_start)
+    end = parse_moment(window_end)
+    if start is None or end is None or end <= start:
+        return {
+            "window_start": str(window_start or ""),
+            "window_end": str(window_end or ""),
+            "covered": [],
+            "gaps": [],
+            "evidence": [],
+            "fully_covered": False,
+            "parsable": False,
+        }
+
+    # 收集所有岗位匹配、且与窗口有交集的有效证书区间
+    raw_segments: list[tuple[datetime, datetime, dict[str, Any]]] = []
     for cert_row in store.rows("crew_cert"):
-        if str(cert_row.get("船员姓名", "")) == crew_name:
-            expiry_str = str(cert_row.get("有效期至", ""))
-            try:
-                expiry = date_type.fromisoformat(expiry_str)
-            except (ValueError, TypeError):
-                continue
-            if expiry <= today:
-                return False, f"船员 {crew_name} 的证书已到期（{expiry_str}），不能排入新航次"
-            # 证书状态为已到期也拦截
-            if cert_row.get("status") == "已到期":
-                return False, f"船员 {crew_name} 的证书已标记到期，不能排入新航次"
-    return True, ""
+        if str(cert_row.get("船员姓名", "")) != crew_name:
+            continue
+        if not _cert_position_matches(cert_row, position):
+            continue
+        window = _cert_effective_window(cert_row)
+        if window is None:
+            continue
+        cert_start, cert_end = window
+        overlap_start = max(start, cert_start)
+        overlap_end = min(end, cert_end)
+        if overlap_start < overlap_end:
+            raw_segments.append((overlap_start, overlap_end, cert_row))
+
+    # 区间合并，得到证书实际覆盖到的班段
+    raw_segments.sort(key=lambda item: item[0])
+    covered: list[dict[str, str]] = []
+    evidence_ids: set[int] = set()
+    for seg_start, seg_end, cert_row in raw_segments:
+        evidence_ids.add(int(cert_row.get("id")))
+        if covered and parse_moment(covered[-1]["end"]) is not None and seg_start <= parse_moment(covered[-1]["end"]):
+            if seg_end > parse_moment(covered[-1]["end"]):
+                covered[-1]["end"] = seg_end.strftime("%Y-%m-%d %H:%M")
+        else:
+            covered.append({
+                "start": seg_start.strftime("%Y-%m-%d %H:%M"),
+                "end": seg_end.strftime("%Y-%m-%d %H:%M"),
+            })
+
+    # 缺口 = 窗口减去覆盖区间；没有任何有效证据的时段必须显式暴露
+    gaps: list[dict[str, str]] = []
+    cursor = start
+    for segment in covered:
+        seg_start = parse_moment(segment["start"])
+        seg_end = parse_moment(segment["end"])
+        if seg_start is not None and cursor < seg_start:
+            gaps.append({
+                "start": cursor.strftime("%Y-%m-%d %H:%M"),
+                "end": seg_start.strftime("%Y-%m-%d %H:%M"),
+            })
+        if seg_end is not None and seg_end > cursor:
+            cursor = seg_end
+    if cursor < end:
+        gaps.append({
+            "start": cursor.strftime("%Y-%m-%d %H:%M"),
+            "end": end.strftime("%Y-%m-%d %H:%M"),
+        })
+
+    evidence = [
+        {
+            "cert_id": int(cert_row.get("id")),
+            "证书编号": cert_row.get("证书编号", ""),
+            "证书类型": cert_row.get("证书类型", ""),
+            "适用岗位": cert_row.get("适用岗位", ""),
+            "签发日期": str(cert_row.get("签发日期", "")),
+            "有效期至": str(cert_row.get("有效期至", "")),
+        }
+        for cert_row in store.rows("crew_cert")
+        if int(cert_row.get("id", 0)) in evidence_ids
+    ]
+    return {
+        "window_start": start.strftime("%Y-%m-%d %H:%M"),
+        "window_end": end.strftime("%Y-%m-%d %H:%M"),
+        "covered": covered,
+        "gaps": gaps,
+        "evidence": evidence,
+        "fully_covered": not gaps,
+        "parsable": True,
+    }
+
+
+def crew_cert_valid_for_shift(
+    crew_name: str,
+    window_start: Any = None,
+    window_end: Any = None,
+    position: str = "",
+) -> tuple[bool, str]:
+    """船员证书是否能覆盖排班窗口（按实际覆盖区间与岗位核验）。
+
+    旧实现只看「是否存在一张今天未到期的证」，一张 15 日中午到期的旧证
+    会被当成覆盖全天岗位。新实现按证书 [签发, 到期) 区间逐段核对：
+    覆盖区间之外（没有任何有效证据）的时段不能正式确认排班。
+    未提供时刻窗口时保留兼容行为：仅拦截已无任何有效证书的船员。
+    """
+    if window_start and window_end:
+        coverage = crew_cert_coverage(crew_name, window_start, window_end, position)
+        if not coverage["parsable"]:
+            return True, ""
+        if coverage["fully_covered"]:
+            return True, ""
+        gap_text = "、".join(f"{gap['start']}至{gap['end']}" for gap in coverage["gaps"])
+        position_text = f"（岗位「{position}」）" if position else ""
+        return False, (
+            f"船员 {crew_name}{position_text}在 {gap_text} 没有有效证书覆盖，"
+            "不能正式确认该时段排班"
+        )
+
+    # 兼容旧调用方：无窗口时只判断该船员是否还有一张当前有效的证书
+    now = datetime.now()
+    for cert_row in store.rows("crew_cert"):
+        if str(cert_row.get("船员姓名", "")) != crew_name:
+            continue
+        window = _cert_effective_window(cert_row)
+        if window is not None and window[0] <= now < window[1]:
+            return True, ""
+    return False, f"船员 {crew_name} 当前没有有效（已核验且未撤销/到期）的证书，不能排入新航次"
 
 
 def seal_vessel_cascade(vessel_id: str | int) -> tuple[bool, str]:
